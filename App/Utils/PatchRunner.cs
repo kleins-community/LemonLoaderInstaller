@@ -198,8 +198,34 @@ public static class PatchRunner
 
         _logger?.Log("Downloading MelonLoader data");
 
+        await EnsureBundledMelonDataAsync();
+
         if (!await DownloadMelonData(_melonDataPath))
             throw new Exception("Failed to download MelonLoader data");
+    }
+
+    /// <summary>
+    /// 首次运行时把 APK 内置的 melon_data.zip 释放到安装器数据目录
+    /// 包含我们 fork 的 LemonLoader 构建
+    /// </summary>
+    private static async Task EnsureBundledMelonDataAsync()
+    {
+        string localPath = Path.Combine(_basePath, "melon_data.zip");
+        if (File.Exists(localPath))
+            return;
+
+        try
+        {
+            using Stream bundled = await Microsoft.Maui.Storage.FileSystem.OpenAppPackageFileAsync("melon_data.zip");
+            Directory.CreateDirectory(_basePath);
+            using FileStream output = File.Create(localPath);
+            await bundled.CopyToAsync(output);
+            _logger?.Log($"Extracted bundled melon_data.zip to [ {localPath} ]");
+        }
+        catch (Exception ex)
+        {
+            _logger?.Log("No bundled melon_data.zip: " + ex.Message);
+        }
     }
 
     private static async Task<bool> DownloadMelonData(string destination)
@@ -222,6 +248,15 @@ public static class PatchRunner
         }
 #endif
 
+        // 优先使用随安装器/手动放置的 melon_data.zip
+        string localMelonData = Path.Combine(_basePath, "melon_data.zip");
+        if (File.Exists(localMelonData))
+        {
+            _logger?.Log($"Using local melon_data.zip [ {localMelonData} ]");
+            File.Copy(localMelonData, destination, true);
+            return true;
+        }
+
         _logger?.Log("Retrieving release info from GitHub");
 
         try
@@ -229,7 +264,27 @@ public static class PatchRunner
             using HttpClient client = new();
             client.DefaultRequestHeaders.Add("User-Agent", "MelonLoaderInstaller/1.0");
 
-            string releaseInfo = await client.GetStringAsync("https://api.github.com/repos/LemonLoader/MelonLoader/releases/latest");
+            string? releaseInfo = null;
+            foreach (string repo in new[] { "kleins-community/LemonLoader", "LemonLoader/MelonLoader" })
+            {
+                try
+                {
+                    releaseInfo = await client.GetStringAsync($"https://api.github.com/repos/{repo}/releases/latest");
+                    _logger?.Log($"Using melon_data from {repo}");
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    _logger?.Log($"Failed to get release info from {repo}: {ex.Message}");
+                }
+            }
+
+            if (releaseInfo == null)
+            {
+                _logger?.Log("Failed to get release info from GitHub");
+                return false;
+            }
+
             JObject baseJson = JObject.Parse(releaseInfo);
             JToken asset = baseJson["assets"]!
                 .First(a => a["name"]!.ToString().StartsWith("melon_data"));
